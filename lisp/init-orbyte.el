@@ -1,8 +1,8 @@
 ;;; init-orbyte.el --- orbyte configuration -*- lexical-binding: t; -*-
 
 ;;; Commentary:
-;; orbyte lives in site-lisp.  Cursor shapes, mode-line indicators, keypad
-;; keys and the Insert/search behaviour are fixed in the package, so only
+;; orbyte lives in site-lisp.  Cursor shapes, mode-line indicators, the SPC
+;; leader and the Insert/search behaviour are fixed in the package, so only
 ;; the mode list and personal key bindings live here.
 
 ;;; Code:
@@ -33,6 +33,7 @@
   ;; the package.  Set before enabling the global mode, since the state of
   ;; existing buffers is chosen when it is turned on.
   (setq orbyte-modes '(text-mode
+		       wdired-mode
                        prog-mode
                        conf-mode
                        fundamental-mode))
@@ -45,6 +46,11 @@
   (add-hook 'orbyte-normal-mode-hook #'my/orbyte-clear-search-highlight)
   (add-hook 'orbyte-insert-mode-hook #'my/orbyte-clear-search-highlight)
   (orbyte-global-mode 1))
+
+;; Komet's plain-key policy: C-x prefers Control when it is bound, while
+;; the help prefix prefers the plain key.  Add ("C-x" ?b ...) here if
+;; wanted; SPC always forces the plain key for one key.
+(setq komet-literal-preferences '(("C-h" . t)))
 
 (provide 'init-orbyte)
 ;;; init-orbyte.el ends here

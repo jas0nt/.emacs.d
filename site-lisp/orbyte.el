@@ -22,7 +22,9 @@
 ;; `orbyte-global-mode' enables one `orbyte-mode' per buffer and picks the
 ;; starting state: Normal for `orbyte-modes', Motion for buffers where
 ;; letters do not insert text, and none for the rest (terminals, shells,
-;; the minibuffer, ...).
+;; the minibuffer, ...).  Modes that switch `major-mode' by hand, such as
+;; WDired, call `orbyte-refresh-state' so their buffers get the right
+;; state.
 ;;
 ;; Deliberate differences from vim:
 ;;  - `v' selects whole lines and `V' selects characters, the reverse of
@@ -34,17 +36,19 @@
 ;;    inclusive vim-style selection.
 ;;  - Transient Mark mode is required; it is on by default.
 ;;
-;; In Normal state SPC starts a keypad (like Meow keypad) that lets you
-;; type key sequences without holding modifiers:
+;; In Normal state SPC starts Komet, which lets you type key sequences
+;; without holding modifiers:
 ;;   SPC f       => C-c f      (leader: any unrecognised first key)
 ;;   SPC SPC     => C-c SPC
+;;   SPC c e     => C-c C-e    (c starts the C-c prefix; SPC e is C-c e)
+;;   SPC /       => C-c C-/    (Control punctuation)
 ;;   SPC x f     => C-x C-f
 ;;   SPC x SPC b => C-x b      (SPC makes the next key literal)
 ;;   SPC m x     => M-x
 ;;   SPC g f     => C-M-f
-;; See `orbyte-keypad' for the full rules.  Define the leader bindings on
-;; C-c in your own config.  When `which-key-mode' is on, the keypad shows
-;; the bindings of the prefix typed so far.
+;; See the Commentary of `komet' for the full rules.  Define the leader
+;; bindings on C-c in your own config.  When `which-key-mode' is on,
+;; Komet shows the bindings of the prefix typed so far.
 ;;
 ;; To add your own Normal-state keys, use `orbyte-define-keys':
 ;;   (orbyte-define-keys (orbyte-normal-map "s" #'my-command))
@@ -56,6 +60,7 @@
 ;;; Code:
 
 (require 'subr-x)
+(require 'komet)
 
 ;; The state minor modes are defined further down; declare their variables
 ;; early so that the commands below can refer to the states.
@@ -473,118 +478,6 @@ hook itself is global."
 ;; A new search replaces the highlight left by the previous one.
 (add-hook 'isearch-mode-hook #'orbyte-clear-search-highlight)
 
-;;;; Keypad (SPC): type key sequences without holding modifiers
-
-(defun orbyte--keypad-event (seq ev mods)
-  "Translate key EV, pressed after the keys in SEQ, into an event.
-MODS is nil, `literal', or a list of modifiers such as (meta).
-Without an explicit modifier, a letter or digit is taken as Control
-when the resulting C-<key> is bound; other keys are always taken
-literally, since Control versions of punctuation are often aliases of
-unrelated keys (C-[ is ESC, for instance)."
-  (cond ((eq mods 'literal) ev)
-        ((consp mods)
-         (or (ignore-errors (event-convert-list (append mods (list ev))))
-             ev))
-        (t
-         (let ((ctrl (and (integerp ev)
-                          (or (<= ?a ev ?z) (<= ?0 ev ?9))
-                          (ignore-errors
-                            (event-convert-list (list 'control ev))))))
-           (if (and ctrl (key-binding (vconcat seq (vector ctrl))))
-               ctrl
-             ev)))))
-
-(defun orbyte--keypad-prompt (seq mods)
-  "Return the echo-area prompt for the keypad."
-  (if (zerop (length seq))
-      "Keypad: x=C-x h=C-h m=M- g=C-M- other=C-c"
-    (format "Keypad: %s%s"
-            (concat (key-description seq) " ")
-            (cond ((eq mods 'literal) "(literal) ")
-                  ((equal mods '(meta)) "M- ")
-                  ((consp mods) "C-M- ")
-                  (t "")))))
-
-;; which-key has no public API for showing an arbitrary keymap, so these
-;; two use its internal functions (as Meow's keypad does).  They are
-;; guarded by `fboundp' and `ignore-errors': if which-key changes, the
-;; popup silently disappears and the keypad still works.
-
-(defun orbyte--keypad-which-key-show (seq)
-  "Show which-key help for the prefix keymap bound to SEQ, if any."
-  (when (and (> (length seq) 0)
-             (bound-and-true-p which-key-mode)
-             (fboundp 'which-key--create-buffer-and-show))
-    (let ((km (key-binding seq)))
-      (when (keymapp km)
-        (ignore-errors
-          (which-key--create-buffer-and-show
-           nil km nil (concat "Keypad: " (key-description seq))))))))
-
-(defun orbyte--keypad-which-key-hide ()
-  "Hide the which-key popup, if which-key is active."
-  (when (and (bound-and-true-p which-key-mode)
-             (fboundp 'which-key--hide-popup))
-    (ignore-errors (which-key--hide-popup))))
-
-(defun orbyte-keypad ()
-  "Read a key sequence without modifier keys, then run it.
-
-The first key chooses the prefix:
-  x / h       C-x / C-h
-  m           M- on the next key        (m x    => M-x)
-  g           C-M- on the next key      (g f    => C-M-f)
-  other key   C-c plus that key, so SPC q runs C-c q,
-              and SPC SPC runs C-c SPC.
-
-Later keys use Control if C-<key> is bound after the keys so far,
-otherwise the plain key (x f => C-x C-f, x s => C-x C-s).  Press SPC
-before a key to force the plain key (x SPC b => C-x b), and m or g
-for Meta or Control-Meta.  C-g or ESC cancels.
-
-With `which-key-mode' on, the bindings under the prefix typed so far
-are shown while reading the next key.
-
-A numeric prefix typed before SPC is passed on to the command."
-  (interactive)
-  (let ((arg current-prefix-arg)
-        (seq [])
-        (mods nil)
-        (done nil))
-    (unwind-protect
-        (progn
-          (while (not done)
-            (orbyte--keypad-which-key-show seq)
-            (let ((ev (read-key (orbyte--keypad-prompt seq mods))))
-              (cond
-               ((memq ev '(?\C-g 27)) (keyboard-quit))
-               ((and (null mods) (eql ev ?m))
-                (setq mods '(meta)))
-               ((and (null mods) (eql ev ?g))
-                (setq mods '(control meta)))
-               ((and (null mods) (> (length seq) 0) (eql ev ?\s))
-                (setq mods 'literal))
-               ((and (null mods) (zerop (length seq)))
-                (setq seq (pcase ev
-                            (?x (kbd "C-x"))
-                            (?h (kbd "C-h"))
-                            (_ (vconcat (kbd "C-c") (vector ev))))))
-               (t
-                (setq seq (vconcat seq (vector (orbyte--keypad-event seq ev mods)))
-                      mods nil)))
-              (when (and (null mods) (> (length seq) 0))
-                (let ((binding (key-binding seq)))
-                  (cond ((null binding)
-                         (user-error "Keypad: %s is undefined"
-                                     (key-description seq)))
-                        ((keymapp binding))
-                        (t (setq done t)))))))
-          ;; Replay the translated keys through the normal command loop.
-          (setq prefix-arg arg
-                unread-command-events (append seq unread-command-events)))
-      (orbyte--keypad-which-key-hide))))
-
 ;;;; Keymaps (qwerty order, lower and upper case side by side)
 
 (defvar-keymap orbyte-g-map
@@ -648,8 +541,8 @@ A numeric prefix typed before SPC is passed on to the command."
   "N" #'orbyte-search-prev
   "M" #'orbyte-window-middle
 
-  ;; Space bar: keypad / leader key (SPC q = C-c q, SPC x f = C-x C-f)
-  "SPC" #'orbyte-keypad
+  ;; Space bar: Komet / leader key (SPC q = C-c q, SPC x f = C-x C-f)
+  "SPC" #'komet
 
   ;; Symbol keys
   "^" #'back-to-indentation
@@ -672,7 +565,7 @@ Everything else is native Emacs."
   :doc "Motion state keymap for buffers that take no text input.
 It only holds the leader by default, so that the buffer's own keys keep
 working; add more with `orbyte-define-keys'."
-  "SPC" #'orbyte-keypad)
+  "SPC" #'komet)
 
 ;;;; Extending the keymaps
 
@@ -790,6 +683,16 @@ bindings."
           (number-sequence ?a ?z))
          t)))
 
+(defun orbyte--state-for-buffer ()
+  "Return the state that fits the current buffer's major mode.
+Normal for `orbyte-modes', none for `orbyte-excluded-modes' and for
+buffers where letters insert text, and Motion otherwise."
+  (cond
+   ((apply #'derived-mode-p orbyte-excluded-modes) nil)
+   ((apply #'derived-mode-p orbyte-modes) 'normal)
+   ((orbyte--self-inserting-p) nil)
+   (t 'motion)))
+
 (defun orbyte--switch-state (state)
   "Enable STATE and disable the other states.
 Each state's minor-mode body already disables the other two, so only
@@ -815,12 +718,24 @@ the current state instead of choosing it again."
   (unless (and orbyte-mode
                (or orbyte-normal-mode orbyte-insert-mode orbyte-motion-mode))
     (orbyte--switch-state
-     (and orbyte-mode
-          (cond
-           ((apply #'derived-mode-p orbyte-excluded-modes) nil)
-           ((apply #'derived-mode-p orbyte-modes) 'normal)
-           ((orbyte--self-inserting-p) nil)
-           (t 'motion))))))
+     (and orbyte-mode (orbyte--state-for-buffer)))))
+
+(defun orbyte-refresh-state ()
+  "Re-choose the state that fits the current buffer's major mode.
+This updates a buffer where `orbyte-mode' is already enabled, unlike
+calling `orbyte-mode' again (which keeps the state it is in).  Does
+nothing when `orbyte-mode' is off."
+  (interactive)
+  (when orbyte-mode
+    (orbyte--switch-state (orbyte--state-for-buffer))))
+
+;; WDired switches `major-mode' by hand instead of calling a major mode
+;; function, so neither `after-change-major-mode-hook' nor
+;; `orbyte-global-mode' runs there.  Choose the state again on both
+;; transitions: Dired is in Motion state, WDired in Normal state.
+(with-eval-after-load 'wdired
+  (add-hook 'wdired-mode-hook #'orbyte-refresh-state)
+  (advice-add 'wdired-change-to-dired-mode :after #'orbyte-refresh-state))
 
 ;;;; Global mode
 
