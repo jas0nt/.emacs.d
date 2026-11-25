@@ -277,6 +277,8 @@ tab bar is still there when the same buffer is shown elsewhere."
   (dired-preview-display-action-alist #'my-dired-preview-to-the-right)
   :config
   (dolist (cmd '(revert-buffer
+		 dired-up-directory
+		 my-dired-enter-directory
                  satchel-action-flag-deletion
                  dired-tabs-goto
                  dired-tabs-prev
