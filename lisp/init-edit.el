@@ -24,6 +24,10 @@
   :demand t
   :bind ("C-c C-m" . markmacro-command-map))
 
+(use-package avy
+  :custom
+  (avy-single-candidate-jump nil))
+
 (use-package pcre2el
   :config
   (pcre-mode 1)
@@ -74,11 +78,31 @@
 (use-package evil-matchit
   :defer t)
 
+
+(defvar-keymap cxc/er-mark-map
+  :doc "Prefix map for `expand-region' mark commands."
+  "w" #'er/mark-word
+  "s" #'er/mark-symbol
+  "S" #'er/mark-symbol-with-prefix
+  "q" #'er/mark-inside-quotes
+  "Q" #'er/mark-outside-quotes
+  "(" #'er/mark-inside-pairs
+  ")" #'er/mark-outside-pairs
+  "t" #'er/mark-inner-tag
+  "T" #'er/mark-outer-tag
+  "u" #'er/mark-url
+  "p" #'er/mark-text-paragraph
+  "." #'er/mark-text-sentence
+  "d" #'er/mark-defun
+  "c" #'er/mark-comment
+  "h" #'mark-whole-buffer)
+(fset 'cxc/er-mark-map cxc/er-mark-map)
+
 (use-package expand-region
   :init
   (setq expand-region-fast-keys-enabled t)
   :config
-  (defun my/er-expand ()
+  (defun cxc/er-expand ()
     "Expand region, then keep expanding with `m' and contracting with `n'."
     (interactive)
     (er/expand-region 1)

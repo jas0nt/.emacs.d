@@ -143,21 +143,6 @@ WORDs are separated by whitespace only."
     (skip-chars-backward " \t\n")
     (skip-chars-backward "^ \t\n")))
 
-(defun orbyte-window-top ()
-  "Move to the first line of the window (vim's H)."
-  (interactive)
-  (move-to-window-line 0))
-
-(defun orbyte-window-bottom ()
-  "Move to the last line of the window (vim's L)."
-  (interactive)
-  (move-to-window-line -1))
-
-(defun orbyte-window-middle ()
-  "Move to the middle line of the window (vim's M)."
-  (interactive)
-  (move-to-window-line nil))
-
 (defun orbyte-match-paren ()
   "Jump to the matching bracket (vim's %)."
   (interactive)
@@ -182,15 +167,6 @@ WORDs are separated by whitespace only."
     (set-marker orbyte--linewise-anchor nil))
   (setq orbyte--linewise-anchor nil))
 
-(defun orbyte--selection-clear ()
-  "Forget any orbyte selection state."
-  (orbyte--linewise-clear))
-
-(defun orbyte--selection-pre-command ()
-  "Drop stale line-wise state once the region has been deactivated."
-  (when (and orbyte--linewise (not (region-active-p)))
-    (orbyte--selection-clear)))
-
 (defun orbyte--line-eol (pos)
   "Return the end of the line at POS, ignoring fields."
   (save-excursion
@@ -200,7 +176,8 @@ WORDs are separated by whitespace only."
 (defun orbyte--linewise-refresh ()
   "Keep a line-wise selection aligned to whole lines.
 Runs from `post-command-hook' so that every motion keeps extending the
-selection by complete lines, the way vim's line-wise visual mode does."
+selection by complete lines, the way vim's line-wise visual mode does.
+`orbyte-o' also calls it after moving the anchor."
   (when (and orbyte--linewise
              (markerp orbyte--linewise-anchor)
              (marker-position orbyte--linewise-anchor)
@@ -221,11 +198,9 @@ Starts an empty selection at point; later motions extend it.  The
 selection is the ordinary Emacs region, so the position at the moving
 end is exclusive, like `kill-region' and `kill-ring-save'."
   (interactive)
+  (orbyte--linewise-clear)
   (if (region-active-p)
-      (progn
-        (deactivate-mark)
-        (orbyte--selection-clear))
-    (orbyte--selection-clear)
+      (deactivate-mark)
     (set-mark (point))))
 
 (defun orbyte-visual-line ()
@@ -238,8 +213,8 @@ line end and does not include the trailing newline."
   (if (and orbyte--linewise (region-active-p))
       (progn
         (deactivate-mark)
-        (orbyte--selection-clear))
-    (orbyte--selection-clear)
+        (orbyte--linewise-clear))
+    (orbyte--linewise-clear)
     (setq orbyte--linewise t
           orbyte--linewise-anchor (copy-marker (pos-bol) t))
     (goto-char (pos-bol))
@@ -255,7 +230,7 @@ Killing uses the native region, like `kill-region'."
   (unless (region-active-p)
     (user-error "No active selection"))
   (kill-region (mark t) (point) 'region)
-  (orbyte--selection-clear)
+  (orbyte--linewise-clear)
   (orbyte-insert-mode 1))
 
 (defun orbyte-paste (&optional arg)
@@ -265,50 +240,37 @@ ARG is passed to `yank'."
   (interactive "*P")
   (when (region-active-p)
     (delete-region (region-beginning) (region-end))
-    (orbyte--selection-clear)
+    (orbyte--linewise-clear)
     (deactivate-mark))
   (yank arg))
 
-(defun orbyte-o ()
+(defun orbyte-exchange-point-and-mark ()
   "With an active selection, swap point and mark (vim's visual o).
 In a line-wise selection this swaps the anchor line, so the selection
-does not collapse.  Otherwise, open a new line below and enter Insert
-state (vim's o)."
+does not collapse."
   (interactive)
   (cond
-   ((not (region-active-p))
-    (orbyte-open-below))
    ((and orbyte--linewise
          (markerp orbyte--linewise-anchor)
          (marker-position orbyte--linewise-anchor))
     (let ((old (marker-position orbyte--linewise-anchor)))
       (set-marker orbyte--linewise-anchor (pos-bol))
-      (goto-char old)))
+      (goto-char old)
+      (orbyte--linewise-refresh)))
    (t
     (exchange-point-and-mark))))
 
 ;;;; Entering / leaving Insert
 
 (defun orbyte-normal ()
-  "Return to Normal state.
-Move back one character first when leaving Insert state, so that point
-sits on the last typed character, the way vim leaves the cursor after
-<escape>."
+  "Return to Normal state."
   (interactive)
-  (when (and orbyte-insert-mode (not (bolp)))
-    (backward-char))
-  (orbyte--selection-clear)
+  (orbyte--linewise-clear)
   (orbyte-normal-mode 1))
 
 (defun orbyte-insert ()
-  "Enter Insert state before point (vim's i)."
+  "Enter Insert state before point."
   (interactive)
-  (orbyte-insert-mode 1))
-
-(defun orbyte-append ()
-  "Enter Insert state after point (vim's a)."
-  (interactive)
-  (unless (eolp) (forward-char))
   (orbyte-insert-mode 1))
 
 (defun orbyte-insert-bol ()
@@ -438,8 +400,7 @@ immediately, so `n' and `N' can be used right away.  Unlike
 
 (defun orbyte--highlight-search ()
   "Use hi-lock to keep the last isearch's matches visible."
-  (when (and (or orbyte-normal-mode orbyte-insert-mode)
-             (not (equal isearch-string "")))
+  (unless (string-empty-p isearch-string)
     (require 'hi-lock nil t)
     (let ((regexp (orbyte--search-regexp)))
       (orbyte-clear-search-highlight)
@@ -457,19 +418,15 @@ Only buffers in Normal or Insert state are affected, even though the
 hook itself is global."
   (when (or orbyte-normal-mode orbyte-insert-mode)
     (setq orbyte--search-fun-function isearch-search-fun-function)
-    (setq orbyte--last-match
-          (unless isearch-mode-end-hook-quit
+    (if isearch-mode-end-hook-quit
+        (setq orbyte--last-match nil)
+      (setq orbyte--last-match
             (when isearch-other-end
               (if isearch-forward
                   (cons isearch-other-end (point))
-                (cons (point) isearch-other-end)))))
-    (when (and orbyte-normal-mode
-               isearch-forward
-               isearch-other-end
-               (not isearch-mode-end-hook-quit))
-      (goto-char isearch-other-end))
-    (when (and (or orbyte-normal-mode orbyte-insert-mode)
-               (not isearch-mode-end-hook-quit))
+                (cons (point) isearch-other-end))))
+      (when (and orbyte-normal-mode isearch-forward isearch-other-end)
+        (goto-char isearch-other-end))
       (orbyte--highlight-search))))
 
 ;; Run before other end hooks: pcre2el restores `isearch-search-fun-function'
@@ -512,24 +469,24 @@ hook itself is global."
   "U" #'undo-redo
   "i" #'orbyte-insert
   "I" #'orbyte-insert-bol
-  "o" #'orbyte-o
+  "o" #'orbyte-open-below
   "O" #'orbyte-open-above
   "p" #'orbyte-paste
 
   ;; a s d f g h j k l
-  "a" #'orbyte-append
+  "a" #'avy-goto-char-timer
   "A" #'orbyte-append-eol
   "d" #'kill-region
   "f" #'orbyte-find-region-or-symbol
   "g" orbyte-g-map
   "G" #'end-of-buffer
   "h" #'backward-char
-  "H" #'orbyte-window-top
+  "H" (lambda () (interactive) (move-to-window-line 0))
   "j" #'next-line
   "J" #'delete-indentation
   "k" #'previous-line
   "l" #'forward-char
-  "L" #'orbyte-window-bottom
+  "L" (lambda () (interactive) (move-to-window-line -1))
 
   ;; z x c v b n m
   "c" #'orbyte-change
@@ -539,7 +496,7 @@ hook itself is global."
   "B" #'orbyte-WORD-backward
   "n" #'orbyte-search-next
   "N" #'orbyte-search-prev
-  "M" #'orbyte-window-middle
+  "M" (lambda () (interactive) (move-to-window-line nil))
 
   ;; Space bar: Komet / leader key (SPC q = C-c q, SPC x f = C-x C-f)
   "SPC" #'komet
@@ -551,6 +508,7 @@ hook itself is global."
   "]" #'forward-paragraph
   "{" #'backward-sentence
   "}" #'forward-sentence
+  ";" #'orbyte-exchange-point-and-mark
   "." #'repeat
   "/" #'isearch-forward-regexp
   "?" #'isearch-backward-regexp
@@ -585,13 +543,19 @@ KEY is anything `keymap-set' accepts, and DEF may be nil to unbind KEY."
         (let (forms)
           (dolist (group groups)
             (let ((map (car group))
-                  (pairs (cdr group)))
+                  (pairs (cdr group))
+                  (map-sym (make-symbol "map"))
+                  (sets nil))
               (while pairs
                 (unless (cdr pairs)
                   (error "orbyte-define-keys: %S has an odd number of arguments"
                          group))
-                (push `(keymap-set ,map ,(car pairs) ,(cadr pairs)) forms)
-                (setq pairs (cddr pairs)))))
+                (push `(keymap-set ,map-sym ,(car pairs) ,(cadr pairs)) sets)
+                (setq pairs (cddr pairs)))
+              (when sets
+                (push `(let ((,map-sym ,map))
+                         ,@(nreverse sets))
+                      forms))))
           (nreverse forms))))
 
 ;;;; States (three minor modes)
@@ -604,14 +568,16 @@ Updated by `orbyte--update-ui'.")
   "Return MODE's lighter, with surrounding whitespace removed.
 MODE is one of the orbyte state minor modes.  This follows the
 `:lighter' value, so customising it also changes the mode line tag."
-  (let ((lighter (cadr (assq mode minor-mode-alist))))
-    (when lighter
-      (let ((tag (if (stringp lighter) lighter (eval lighter))))
-        (when (stringp tag)
-          (string-trim tag))))))
+  (let* ((lighter (cadr (assq mode minor-mode-alist)))
+         (tag (if (stringp lighter) lighter (eval lighter t))))
+    (when (stringp tag)
+      (string-trim tag))))
 
 (defun orbyte--update-ui ()
-  "Update cursor shape and mode line tag for the current state."
+  "Update cursor shape and mode line tag for the current state.
+Also drop the search highlight when no state with `n' / `N' is active."
+  (unless (or orbyte-normal-mode orbyte-insert-mode)
+    (orbyte-clear-search-highlight))
   (if (or orbyte-normal-mode orbyte-insert-mode orbyte-motion-mode)
       (progn
         (setq-local cursor-type (if orbyte-insert-mode 'bar 'box))
@@ -631,15 +597,13 @@ MODE is one of the orbyte state minor modes.  This follows the
       (progn
         ;; Keep line-wise selections aligned to whole lines, and drop
         ;; stale state when the mark is deactivated.
-        (add-hook 'pre-command-hook #'orbyte--selection-pre-command nil t)
         (add-hook 'post-command-hook #'orbyte--linewise-refresh nil t)
-        (add-hook 'deactivate-mark-hook #'orbyte--selection-clear nil t)
+        (add-hook 'deactivate-mark-hook #'orbyte--linewise-clear nil t)
         (orbyte-insert-mode -1)
         (orbyte-motion-mode -1))
-    (remove-hook 'pre-command-hook #'orbyte--selection-pre-command t)
     (remove-hook 'post-command-hook #'orbyte--linewise-refresh t)
-    (remove-hook 'deactivate-mark-hook #'orbyte--selection-clear t)
-    (orbyte--selection-clear))
+    (remove-hook 'deactivate-mark-hook #'orbyte--linewise-clear t)
+    (orbyte--linewise-clear))
   (orbyte--update-ui))
 
 (define-minor-mode orbyte-motion-mode
