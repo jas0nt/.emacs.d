@@ -26,12 +26,14 @@
 ;; it (`^', RET, `find-alternate-file', ...).
 ;;
 ;; Buffer lifetime is controlled by `dired-tabs-kill-old-buffer'.  When
-;; nil, the Dired buffer you leave is always kept alive.  When non-nil --
-;; the default follows `dired-kill-when-opening-new-dired-buffer' -- the
-;; old Dired buffer is killed after a tab switch, EXCEPT when some tab
-;; still shows its directory: those buffers stay alive so that switching
-;; back to a tab is instant (important on slow external drives) and
-;; regular Dired marks survive.  Only buffers no tab refers to are killed.
+;; nil, Dired buffers are left alone.  When non-nil -- the default follows
+;; `dired-kill-when-opening-new-dired-buffer' -- a Dired buffer is killed
+;; once no tab refers to it and it is not visible.  Closing a tab frees
+;; its buffer; an ordinary tab switch does not, because the tab you leave
+;; still shows that directory, so switching back is instant (important on
+;; slow external drives) and regular Dired marks survive.  Navigating to
+;; another directory inside Dired is left to Dired's own
+;; `dired-kill-when-opening-new-dired-buffer'.
 ;;
 ;; Navigating inside Dired (RET on a directory, `^', or calling `dired'
 ;; while already in a Dired buffer) makes the current tab follow you, like
@@ -121,8 +123,8 @@
   :group 'dired)
 
 (defcustom dired-tabs-show-header-line t
-  "When non-nil, show the tab bar in the header line of Dired buffers
-while there are two or more tabs."
+  "When non-nil, show the tab bar in Dired header lines.
+The bar is shown while there are two or more tabs."
   :type 'boolean
   :group 'dired-tabs)
 
@@ -149,18 +151,20 @@ persisted."
   :group 'dired-tabs)
 
 (defcustom dired-tabs-save-delay 5
-  "Seconds of idle time after a structural change before saving the tabs."
+  "Seconds of idle time after a change before saving the tabs."
   :type 'number
   :group 'dired-tabs)
 
 (defcustom dired-tabs-kill-old-buffer
   (bound-and-true-p dired-kill-when-opening-new-dired-buffer)
-  "When non-nil, kill the old Dired buffer after switching tabs.
-This avoids lingering buffers for directories you merely passed through.
-A buffer is never killed if it is still visible in another window, or if
-some tab still shows its directory (so going back to that tab is
-instant).  Regular Dired marks (`*') in a killed buffer are lost;
-`dired-satchel' marks are redrawn automatically."
+  "When non-nil, kill a Dired buffer once no tab refers to it anymore.
+Closing a tab frees its buffer if it is not visible in another window
+and no other tab shows that directory.  An ordinary tab switch keeps the
+buffer you leave, because the tab you leave still shows it, so switching
+back is instant; navigating to another directory inside Dired is left to
+Dired's own `dired-kill-when-opening-new-dired-buffer'.  Regular Dired
+marks (`*') in a killed buffer are lost; `dired-satchel' marks are
+redrawn automatically."
   :type 'boolean
   :group 'dired-tabs)
 
@@ -209,7 +213,8 @@ The current tab is shortened last when the bar has to be squeezed."
 Such tabs get parent components prepended, e.g. \"DiskA/Photos\" and
 \"DiskB/Photos\", only as many as needed.  Truncation (see
 `dired-tabs-label-width') cuts the end of a label, so the distinguishing
-parent part stays visible."
+parent part stays visible as far as the label width allows; the tab
+numbers always distinguish the tabs."
   :type 'boolean
   :group 'dired-tabs)
 
@@ -256,14 +261,11 @@ Keeps `dired-tabs--dired-advice' from treating our own tab switches as
 \"entering Dired from elsewhere\".")
 
 (defvar dired-tabs--version 0
-  "Bumped whenever the tabs change structurally (invalidates the bar cache).")
+  "Bumped whenever a tab or the current tab's directory changes.
+Invalidates the bar cache.")
 
 (defvar dired-tabs--bar-cache nil
-  "(VERSION WIDTH DIR . STRING) of the last rendered tab bar, or nil.")
-
-(defvar dired-tabs--last-seen nil
-  "(BUFFER DIR . POINT) at the last tracked command, or nil.
-Lets `dired-tabs--track' return immediately when nothing has moved.")
+  "(VERSION WIDTH STRING) of the last rendered tab bar, or nil.")
 
 (defvar dired-tabs--wake-process nil
   "Background process that is waking a slow directory, or nil.
@@ -304,8 +306,13 @@ current tab number has no tab (which must never signal: this runs from
 `post-command-hook')."
   (when (derived-mode-p 'dired-mode)
     (when-let* ((tab (dired-tabs--find dired-tabs--current)))
-      (setf (dired-tabs-tab-dir tab) (expand-file-name default-directory)
-            (dired-tabs-tab-file tab) (dired-get-filename nil t)))))
+      (let ((dir (expand-file-name default-directory)))
+        ;; The bar shows the current tab's directory, so a change here
+        ;; invalidates the cache.
+        (unless (equal dir (dired-tabs-tab-dir tab))
+          (cl-incf dired-tabs--version))
+        (setf (dired-tabs-tab-dir tab) dir
+              (dired-tabs-tab-file tab) (dired-get-filename nil t))))))
 
 ;; ---------------------------------------------------------------------
 ;; Persistence
@@ -343,19 +350,17 @@ tabs does not overwrite the saved state."
       (error (message "dired-tabs: cannot save tabs: %s"
                       (error-message-string err))))))
 
-(defun dired-tabs--write-now ()
-  "Timer function: clear the timer slot, then save."
-  (setq dired-tabs--write-timer nil)
-  (dired-tabs--write))
-
 (defun dired-tabs--schedule-write ()
   "Save the tabs after `dired-tabs-save-delay' idle seconds (debounced)."
   (when dired-tabs-save-file
     (when (timerp dired-tabs--write-timer)
       (cancel-timer dired-tabs--write-timer))
     (setq dired-tabs--write-timer
-          (run-with-idle-timer dired-tabs-save-delay nil
-                               #'dired-tabs--write-now))))
+          (run-with-idle-timer
+           dired-tabs-save-delay nil
+           (lambda ()
+             (setq dired-tabs--write-timer nil)
+             (dired-tabs--write))))))
 
 (defun dired-tabs--restore ()
   "Load the tabs saved by a previous session, once.
@@ -376,7 +381,9 @@ the next tab command or outside `dired' call picks the tabs up."
                            (read (current-buffer)))))
                  (tabs (and (eq (plist-get data :version) 1)
                             (cl-loop for (num dir file) in (plist-get data :tabs)
-                                     when (and (natnump num) (stringp dir))
+                                     when (and (natnump num)
+                                               (stringp dir)
+                                               (file-name-absolute-p dir))
                                      collect (dired-tabs--make
                                               :num num :dir dir
                                               :file (and (stringp file) file))))))
@@ -419,55 +426,51 @@ get the same label but show different directories, the clashing labels
 are extended with parent components (\"Photos\" becomes \"DiskB/Photos\")
 until they differ or run out of components.  With
 `dired-tabs-disambiguate' nil, only the last component is used."
-  (let* ((comps (mapcar #'dired-tabs--components dirs))
-         (depths (make-list (length dirs) 1))
-         (labels (cl-mapcar #'dired-tabs--join comps depths)))
+  (let* ((dirs (mapcar #'file-name-as-directory dirs))
+         (comps (mapcar #'dired-tabs--components dirs))
+         (depths (make-list (length dirs) 1)))
     (when dired-tabs-disambiguate
       (let ((changed t))
         (while changed
           (setq changed nil)
-          (let ((i 0))
-            (dolist (label labels)
-              (when (and (> (cl-count label labels :test #'equal) 1)
-                         (< (nth i depths) (length (nth i comps))))
-                ;; Only grow entries that clash with a *different* path,
-                ;; not tabs that show exactly the same directory.
-                (when (cl-some (lambda (other-label other-dir)
-                                 (and (equal other-label label)
-                                      (not (equal other-dir (nth i dirs)))))
-                               labels dirs)
-                  (cl-incf (nth i depths))
-                  (setq changed t)))
-              (cl-incf i)))
-          (setq labels (cl-mapcar #'dired-tabs--join comps depths)))))
-    labels))
+          ;; Group index by label; grow every member of a group that
+          ;; points at more than one directory.  Tabs showing exactly the
+          ;; same directory keep sharing a label.
+          (let ((groups (make-hash-table :test #'equal)))
+            (cl-loop for label in (cl-mapcar #'dired-tabs--join comps depths)
+                     for i from 0
+                     do (push i (gethash label groups)))
+            (maphash
+             (lambda (_label idxs)
+               (when (cdr idxs)
+                 (dolist (i idxs)
+                   (when (and (< (nth i depths) (length (nth i comps)))
+                              (cl-some (lambda (j)
+                                         (not (equal (nth i dirs) (nth j dirs))))
+                                       idxs))
+                     (cl-incf (nth i depths))
+                     (setq changed t)))))
+             groups)))))
+    (cl-mapcar #'dired-tabs--join comps depths)))
 
 (defun dired-tabs--shorten (label max)
   "Truncate LABEL to at most MAX columns, ending with an ellipsis.
 Uses display width, so double-width (CJK) characters are handled."
   (if (<= (string-width label) max)
       label
-    (truncate-string-to-width label (max 2 max) nil nil "…")))
+    (truncate-string-to-width label (max 1 max) nil nil "…")))
 
-(defun dired-tabs--entries (cap cur-cap)
-  "Return (NUM LABEL CURRENT) for every tab.
+(defun dired-tabs--entries (labels cap cur-cap)
+  "Return (NUM LABEL CURRENT) for every tab, using precomputed LABELS.
 Labels are shortened to CAP columns, or CUR-CAP for the current tab."
-  (let* ((dirs (mapcar
-                (lambda (tab)
-                  ;; The current tab's saved dir is stale until we leave it.
-                  (if (= (dired-tabs-tab-num tab) dired-tabs--current)
-                      default-directory
-                    (dired-tabs-tab-dir tab)))
-                dired-tabs--list))
-         (labels (dired-tabs--labels dirs)))
-    (cl-mapcar
-     (lambda (tab label)
-       (let* ((num (dired-tabs-tab-num tab))
-              (current (= num dired-tabs--current)))
-         (list num
-               (dired-tabs--shorten label (if current cur-cap cap))
-               current)))
-     dired-tabs--list labels)))
+  (cl-mapcar
+   (lambda (tab label)
+     (let* ((num (dired-tabs-tab-num tab))
+            (current (= num dired-tabs--current)))
+       (list num
+             (dired-tabs--shorten label (if current cur-cap cap))
+             current)))
+   dired-tabs--list labels))
 
 (defun dired-tabs--entry-width (entry)
   "Return the display width of ENTRY as drawn: \" N label \"."
@@ -487,8 +490,9 @@ Return (HIDDEN-LEFT VISIBLE HIDDEN-RIGHT), leaving room for the two
          (hi lo))
     (cl-flet ((width (from to)
                 (+ (dired-tabs--total (cl-subseq entries from (1+ to)))
-                   (if (> from 0) (+ 3 (length (number-to-string from))) 0)
-                   (if (< to (1- n)) (+ 3 (length (number-to-string (- n to 1)))) 0))))
+                   ;; +1 for the separator mapconcat puts before the marker.
+                   (if (> from 0) (+ 4 (length (number-to-string from))) 0)
+                   (if (< to (1- n)) (+ 4 (length (number-to-string (- n to 1)))) 0))))
       (let ((grew t))
         (while grew
           (setq grew nil)
@@ -511,21 +515,24 @@ Return (HIDDEN-LEFT VISIBLE HIDDEN-RIGHT), leaving room for the two
 Labels are truncated; if that is not enough, the bar is squeezed down to
 `dired-tabs-min-label-width', and finally tabs far from the current one
 are hidden behind \"‹N\" / \"N›\" markers."
-  (let* ((avail (max 20 (- (window-width) 2)))
-         (cap dired-tabs-label-width)
+  (let* ((avail (max 8 (- (window-width) 2)))
+         (minw (max 1 dired-tabs-min-label-width))
+         (cap (max minw dired-tabs-label-width))
          (cur-cap (max cap dired-tabs-current-label-width))
-         (entries (dired-tabs--entries cap cur-cap))
+         (labels (dired-tabs--labels
+                  (mapcar #'dired-tabs-tab-dir dired-tabs--list)))
+         (entries (dired-tabs--entries labels cap cur-cap))
          (hidden-left 0)
          (hidden-right 0)
          (shrinking t))
     ;; 1. Shrink the labels (others first, the current tab last).
     (while (and shrinking (> (dired-tabs--total entries) avail))
-      (cond ((> cap dired-tabs-min-label-width)
+      (cond ((> cap minw)
              (setq cap (1- cap)))
-            ((> cur-cap dired-tabs-min-label-width)
+            ((> cur-cap minw)
              (setq cur-cap (1- cur-cap)))
             (t (setq shrinking nil)))
-      (setq entries (dired-tabs--entries cap cur-cap)))
+      (setq entries (dired-tabs--entries labels cap cur-cap)))
     ;; 2. Still too wide: hide the tabs farthest from the current one.
     (when (> (dired-tabs--total entries) avail)
       (pcase-let ((`(,lo ,visible ,hi) (dired-tabs--window entries avail)))
@@ -544,19 +551,18 @@ are hidden behind \"‹N\" / \"N›\" markers."
 
 (defun dired-tabs--format ()
   "Return the tab bar for the header line, or nil when there is only one tab.
-The result is cached in a single slot, keyed on the tab version, the
-window width and the current directory (the current tab's label)."
+The result is cached in a single slot, keyed on the tab version and the
+window width.  The bar shows the current tab's stored directory, which
+`dired-tabs--save' keeps up to date and which invalidates the cache."
   (when (cdr dired-tabs--list)
     (let ((c dired-tabs--bar-cache)
           (w (window-width)))
       (if (and c
                (eql (car c) dired-tabs--version)
-               (eql (cadr c) w)
-               (equal (nth 2 c) default-directory))
-          (nthcdr 3 c)
+               (eql (cadr c) w))
+          (nth 2 c)
         (let ((s (dired-tabs--render-bar)))
-          (setq dired-tabs--bar-cache
-                (cl-list* dired-tabs--version w default-directory s))
+          (setq dired-tabs--bar-cache (list dired-tabs--version w s))
           s)))))
 
 (defun dired-tabs--apply-header ()
@@ -574,7 +580,6 @@ Only touches `header-line-format' when it is unset or already ours."
 Only buffers registered in `dired-buffers' are visited, not the whole
 `buffer-list'."
   (cl-incf dired-tabs--version)
-  (setq dired-tabs--last-seen nil)
   (dolist (entry dired-buffers)
     (when (buffer-live-p (cdr entry))
       (with-current-buffer (cdr entry)
@@ -598,7 +603,7 @@ enough: the first such buffer would get no header line."
 ;; ---------------------------------------------------------------------
 
 (defun dired-tabs--dir-in-use-p (buf)
-  "Non-nil if some tab shows the directory of the Dired buffer BUF."
+  "Non-nil if the directory of the Dired buffer BUF is shown by some tab."
   (let ((d (file-name-as-directory
             (buffer-local-value 'default-directory buf))))
     (seq-some (lambda (tab)
@@ -645,14 +650,10 @@ The process is forgotten first, so that its sentinel does nothing."
       (setq dired-tabs--wake-process nil)
       (when (process-live-p proc)
         (delete-process proc)))))
-
-(defun dired-tabs--cancel-wake-on-command ()
-  "Abandon a pending background switch when another command starts.
-Runs from `pre-command-hook', so a directory that is still being woken
-never replaces the buffer under the user's hands long after the switch
-was asked for.  The tab remains the one that is on screen."
-  (when dired-tabs--wake-process
-    (dired-tabs--cancel-wake)))
+;; Also abandon a pending switch as soon as another command starts, so a
+;; directory that is still being woken never replaces the buffer under the
+;; user's hands long after the switch was asked for.
+(add-hook 'pre-command-hook #'dired-tabs--cancel-wake)
 
 (defun dired-tabs--wake (dir cont)
   "Read DIR in a background process, then call CONT with the outcome.
@@ -664,18 +665,19 @@ disk spins up or an automount point gets mounted.  If DIR answers within
 `dired-tabs-wake-grace' the switch stays synchronous; otherwise CONT
 runs from the process sentinel."
   ;; The child must not inherit a `default-directory' on the mount that
-  ;; is being probed: starting it would fail before `ls' even runs.
+  ;; is being probed: starting it would fail before `ls' even runs.  Bind
+  ;; it only around `make-process', not around CONT (which calls `dired').
   (let* ((program (dired-tabs--wake-program))
-         (default-directory temporary-file-directory)
-         (proc (condition-case nil
-                   (make-process
-                    :name "dired-tabs-wake"
-                    :command (list program "-A" dir)
-                    :connection-type 'pipe
-                    :noquery t
-                    :buffer nil
-                    :filter #'ignore)
-                 (error nil))))
+         (proc (let ((default-directory temporary-file-directory))
+                (condition-case nil
+                    (make-process
+                     :name "dired-tabs-wake"
+                     :command (list program "-A" dir)
+                     :connection-type 'pipe
+                     :noquery t
+                     :buffer nil
+                     :filter #'ignore)
+                  (error nil)))))
     (cond
      ((null proc)
       ;; No process: report DIR as unavailable rather than signaling.
@@ -695,7 +697,7 @@ runs from the process sentinel."
        (lambda (p _event)
          (when (eq p dired-tabs--wake-process)
            (setq dired-tabs--wake-process nil)
-           (when (memq (process-status p) '(exit signal))
+           (when (memq (process-status p) '(exit signal failed))
              (dired-tabs--wake-finish
               dir cont (not (zerop (process-exit-status p))))))))))))
 
@@ -703,17 +705,22 @@ runs from the process sentinel."
   "Finish a background wake-up of DIR, calling CONT with FAILED.
 CONT is skipped while a prompt is active: the tab simply stays current
 and can be opened again later."
-  (message "")
+  ;; Clear our own "waking" message, but not an unrelated one.
+  (when (and (current-message)
+             (string-prefix-p "dired-tabs: waking " (current-message)))
+    (message nil))
   (if (active-minibuffer-window)
-      (message "dired-tabs: %s is ready" (abbreviate-file-name dir))
+      (message "dired-tabs: %s is %s" (abbreviate-file-name dir)
+               (if failed "unavailable" "ready"))
     (condition-case err
         (funcall cont failed)
       (error (message "dired-tabs: %s" (error-message-string err))))))
 
-(defun dired-tabs--show (tab old live)
+(defun dired-tabs--show (tab old live &optional file)
   "Display TAB's directory in the selected window and restore its cursor.
 OLD is the buffer the switch started from; LIVE, if non-nil, is an
-existing Dired buffer for the directory, which is reused as is."
+existing Dired buffer for the directory, which is reused as is.  FILE,
+if non-nil, is the file to put point on instead of the tab's saved file."
   (if live
       (switch-to-buffer live)
     (let ((dir (dired-tabs-tab-dir tab)))
@@ -725,14 +732,14 @@ existing Dired buffer for the directory, which is reused as is."
   ;; is on screen, even while a slow directory is still being woken.
   (setq dired-tabs--current (dired-tabs-tab-num tab))
   (dired-tabs--maybe-kill old)
-  (when-let* ((file (dired-tabs-tab-file tab)))
-    (unless (equal file (dired-get-filename nil t))
-      (dired-goto-file file)))
+  (when-let* ((target (or file (dired-tabs-tab-file tab))))
+    (unless (equal target (dired-get-filename nil t))
+      (dired-goto-file target)))
   (dired-tabs--refresh))
 
-(defun dired-tabs--visit (tab &optional then on-error)
+(defun dired-tabs--visit (tab &optional file on-error)
   "Show TAB's directory in the selected window and restore its cursor.
-Call THEN, if non-nil, once the directory is displayed.
+If FILE is non-nil, put point on it instead of the tab's saved file.
 If a live Dired buffer for the directory exists (and
 `dired-auto-revert-buffer' is off) it is switched to without any disk
 access; otherwise `dired' is called.  A directory on slow media is first
@@ -761,10 +768,8 @@ message."
                                     (format "%s is unavailable (unmounted or unreachable)"
                                             (abbreviate-file-name dir))))
                    (condition-case err
-                       (progn
-                         (dired-tabs--show tab old live)
-                         (when then (funcall then)))
-                     (user-error (funcall fail err)))))))
+                       (dired-tabs--show tab old live file)
+                     (error (funcall fail err)))))))
     (if (or live
             (not (dired-tabs--slow-dir-p dir))
             (not (dired-tabs--wake-program)))
@@ -808,8 +813,10 @@ The new tab shows the same directory, so no buffer switch is needed."
 (defun dired-tabs--next-free-number ()
   "Return the number for a new tab.
 That is the smallest unused number (up to 9) greater than the current
-tab's, else the smallest unused number overall.  The external tab's
-number (`dired-tabs-external-tab') is never chosen."
+tab's, else the smallest unused number overall.  If every digit is
+taken, a number above 9 can be created; it is reachable with
+`dired-tabs-prev'/`dired-tabs-next' but has no digit key.  The external
+tab's number (`dired-tabs-external-tab') is never chosen."
   (let ((used (cons dired-tabs-external-tab
                     (mapcar #'dired-tabs-tab-num dired-tabs--list))))
     (or (cl-loop for n from (1+ dired-tabs--current) to 9
@@ -842,31 +849,38 @@ displayed here; the caller is about to show DIR itself."
                    dired-tabs--list)))
     (if existing
         (setq dired-tabs--current (dired-tabs-tab-num existing))
-      (let ((tab (dired-tabs--find dired-tabs-external-tab)))
+      (let* ((tab (dired-tabs--find dired-tabs-external-tab))
+             (old-dir (and tab (dired-tabs-tab-dir tab))))
         (if tab
             (setf (dired-tabs-tab-dir tab) dir
                   (dired-tabs-tab-file tab) nil)
           (push (dired-tabs--make :num dired-tabs-external-tab :dir dir)
                 dired-tabs--list)
           (dired-tabs--sort))
-        (setq dired-tabs--current dired-tabs-external-tab)))
+        (setq dired-tabs--current dired-tabs-external-tab)
+        ;; The external tab is transient: free the buffer it no longer
+        ;; shows, unless another tab or window still needs it.
+        (when old-dir
+          (dired-tabs--maybe-kill
+           (dired-find-buffer-nocreate old-dir)))))
     (dired-tabs--refresh)))
 
 (defun dired-tabs--dired-advice (orig dirname &rest args)
-  "Around advice for `dired'.
-When called from a non-Dired buffer, route DIRNAME to the right tab (see
-`dired-tabs-external-tab') before calling ORIG with DIRNAME and ARGS.
-Tabs saved by a previous session are loaded first."
+  "Around advice for `dired', called with DIRNAME and ARGS.
+When Dired is entered from a non-Dired buffer, route the directory that
+ORIG displays for DIRNAME to the right tab (see
+`dired-tabs-external-tab').  Routing happens after ORIG succeeds, so a
+failed `dired' cannot overwrite a tab.  Tabs saved by a previous session
+are loaded first."
   (dired-tabs--restore)
-  (when (and dired-tabs-external-tab
-             dired-tabs--list
-             (not dired-tabs--busy)
-             (not (derived-mode-p 'dired-mode))
-             (stringp dirname)
-             (file-directory-p dirname))
-    (dired-tabs--enter-external
-     (file-name-as-directory (expand-file-name dirname))))
-  (apply orig dirname args))
+  (let ((outside (and dired-tabs-external-tab
+                      dired-tabs--list
+                      (not dired-tabs--busy)
+                      (not (derived-mode-p 'dired-mode)))))
+    (prog1 (apply orig dirname args)
+      (when (and outside (derived-mode-p 'dired-mode))
+        (dired-tabs--enter-external
+         (file-name-as-directory (expand-file-name default-directory)))))))
 
 (advice-add 'dired :around #'dired-tabs--dired-advice)
 
@@ -874,31 +888,20 @@ Tabs saved by a previous session are loaded first."
   "Keep the current tab's saved directory and cursor file up to date.
 This way the tab is correct even if you leave Dired without switching
 tabs, e.g. by opening a file.  A change of directory also schedules a
-save.  When the buffer, its `default-directory' object and point are all
-unchanged since the last call, return immediately.  Errors are demoted
-to messages: an error in `post-command-hook' would make Emacs drop the
-hook and tracking would silently stop."
+save.  Errors are demoted to messages: an error in `post-command-hook'
+would make Emacs drop the hook and tracking would silently stop."
   (when (and dired-tabs--list
              (derived-mode-p 'dired-mode)
              (eq (current-buffer) (window-buffer)))
-    (let ((seen dired-tabs--last-seen))
-      (unless (and seen
-                   (eq (car seen) (current-buffer))
-                   (eq (cadr seen) default-directory)
-                   (eql (cddr seen) (point)))
-        (with-demoted-errors "dired-tabs: %S"
-          (let ((moved (not (and seen (eq (cadr seen) default-directory)))))
-            (dired-tabs--save)
-            (setq dired-tabs--last-seen
-                  (cons (current-buffer) (cons default-directory (point))))
-            (when moved
-              (dired-tabs--schedule-write))))))))
+    (with-demoted-errors "dired-tabs: %S"
+      (when-let* ((tab (dired-tabs--find dired-tabs--current)))
+        (let ((moved (not (equal default-directory
+                                 (dired-tabs-tab-dir tab)))))
+          (dired-tabs--save)
+          (when moved
+            (dired-tabs--schedule-write)))))))
 
 (add-hook 'post-command-hook #'dired-tabs--track)
-
-;; A switch that is still waiting for a slow disk is dropped as soon as
-;; the user does something else; see `dired-tabs--cancel-wake-on-command'.
-(add-hook 'pre-command-hook #'dired-tabs--cancel-wake-on-command)
 
 ;; ---------------------------------------------------------------------
 ;; Commands
@@ -1008,8 +1011,8 @@ buffer, skipping any Dired buffers you navigated through: every tab
 keeps its directory and cursor.  (A window opened just for Dired, with
 no history, is closed instead.)
 In any other buffer, return to the current tab's Dired; if the file you
-are visiting lives in that directory, the cursor lands on it.
-With a prefix argument (JUMP), or when no tab exists yet, call
+are visiting lives in that directory, the cursor lands on it.  Outside
+Dired, a prefix argument (JUMP), or when there is no tab yet, calls
 `dired-jump' instead, which shows the directory of the current file
 \(routed through the external tab, see `dired-tabs-external-tab').
 Tabs saved by a previous session count as existing tabs."
@@ -1027,18 +1030,14 @@ Tabs saved by a previous session count as existing tabs."
    ((or jump (null dired-tabs--list))
     (dired-jump))
    (t
-    (let ((file buffer-file-name)
-          (tab (or (dired-tabs--find dired-tabs--current)
-                   (car dired-tabs--list))))
-      (dired-tabs--visit
-       tab
-       (lambda ()
-         (when (and file
-                    (equal (file-name-directory file)
-                           (file-name-as-directory (dired-tabs-tab-dir tab))))
-           (dired-goto-file file)))
-       ;; A tab whose directory is gone must not make Dired unreachable.
-       #'dired-tabs--visit-fallback)))))
+    (let* ((tab (or (dired-tabs--find dired-tabs--current)
+                    (car dired-tabs--list)))
+           (file (and buffer-file-name
+                      (equal (file-name-directory buffer-file-name)
+                             (file-name-as-directory (dired-tabs-tab-dir tab)))
+                      buffer-file-name)))
+      ;; A tab whose directory is gone must not make Dired unreachable.
+      (dired-tabs--visit tab file #'dired-tabs--visit-fallback)))))
 
 (provide 'dired-tabs)
 ;;; dired-tabs.el ends here
