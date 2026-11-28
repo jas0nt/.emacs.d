@@ -2518,6 +2518,145 @@ Dired entry point for `satchel-script-execute'."
    ("q" "Quit" transient-quit-all)])
 
 ;; ---------------------------------------------------------------------
+;; Incoming hints in the destination directory
+;; ---------------------------------------------------------------------
+;;
+;; While a copy/move operation is still in the queue, its destination
+;; Dired buffer shows one virtual "incoming" line per file (an overlay
+;; after the `total' line; the buffer text is never modified).  The hints
+;; disappear when the operation leaves the queue.  They are redrawn from
+;; advice on `satchel--queue-save', `satchel--queue-load' and
+;; `satchel--executor-update-progress' (throttled, visible buffers only),
+;; so no existing function needs to know about them.
+
+(defcustom satchel-show-incoming t
+  "Non-nil: show queued copy/move targets in the destination Dired buffer.
+The hints are overlays (virtual lines); they never change the buffer."
+  :type 'boolean
+  :group 'dired-satchel)
+
+(defcustom satchel-incoming-max-lines 12
+  "Maximum number of incoming hint lines per directory."
+  :type 'integer
+  :group 'dired-satchel)
+
+(defface satchel-incoming-face
+  '((t :inherit satchel-queued-file-face :slant italic))
+  "Face of the incoming file lines in the destination directory."
+  :group 'dired-satchel)
+
+(defvar satchel--last-incoming-refresh nil
+  "Time of the last progress-driven incoming-hint redraw, or nil.")
+
+(defun satchel--incoming-index ()
+  "Return a hash: destination dir -> list of (NAME . OP), in queue order."
+  (let ((index (make-hash-table :test 'equal)))
+    (dolist (op satchel--script-ops)
+      (when (memq (satchel-op-type op) '(copy move))
+        (let ((dest (satchel-op-dest op)))
+          (dolist (f (satchel-op-files op))
+            (push (cons (satchel--base-name f) op)
+                  (gethash dest index))))))
+    (maphash (lambda (k v) (puthash k (nreverse v) index)) index)
+    index))
+
+(defun satchel--incoming-anchor (dir)
+  "Return (BEG . END) of the line after which DIR's hints are shown, or nil.
+This is the `total' line when present, else the directory header line."
+  (save-excursion
+    (when (dired-goto-subdir dir)
+      (let ((bol (line-beginning-position))
+            (eol (line-end-position)))
+        (forward-line 1)
+        (unless (or (eobp) (ignore-errors (dired-move-to-filename)))
+          (when (< (line-beginning-position) (line-end-position))
+            (setq bol (line-beginning-position)
+                  eol (line-end-position))))
+        (cons bol eol)))))
+
+(defun satchel--incoming-text (entries)
+  "Return the after-string showing ENTRIES, a list of (NAME . OP)."
+  (let* ((shown (seq-take entries satchel-incoming-max-lines))
+         (more (- (length entries) (length shown)))
+         (lines
+          (mapcar
+           (lambda (e)
+             (let ((op (cdr e)))
+               (concat
+                "  "
+                (propertize (concat "⇣ " (satchel--sanitize-comment (car e)))
+                            'face 'satchel-incoming-face)
+                "  ("
+                (symbol-name (satchel-op-type op))
+                " · "
+                (satchel--preview-status-label op)
+                ")")))
+           shown)))
+    (when (> more 0)
+      (setq lines (append lines
+                          (list (propertize (format "  ⇣ +%d more" more)
+                                            'face 'shadow)))))
+    (concat "\n" (mapconcat #'identity lines "\n"))))
+
+(defun satchel--paint-incoming (&optional index)
+  "Draw incoming hints in the current Dired buffer.
+INDEX is the result of `satchel--incoming-index'; computed if nil."
+  (when (derived-mode-p 'dired-mode)
+    (remove-overlays (point-min) (point-max) 'satchel-incoming t)
+    (when (and satchel-show-incoming satchel--script-ops)
+      (let ((index (or index (satchel--incoming-index))))
+        (when (> (hash-table-count index) 0)
+          (dolist (sub dired-subdir-alist)
+            (let ((dir (car sub)))
+              (when-let* ((entries (gethash dir index))
+                          (anchor (satchel--incoming-anchor dir)))
+                (let ((ov (make-overlay (car anchor) (cdr anchor))))
+                  (overlay-put ov 'satchel-incoming t)
+                  (overlay-put ov 'evaporate t)
+                  (overlay-put ov 'after-string
+                               (satchel--incoming-text entries)))))))))))
+
+(defun satchel--paint-incoming-in-all-buffers (&optional visible-only)
+  "Redraw incoming hints in Dired buffers, sharing one index.
+With VISIBLE-ONLY, skip buffers that are not displayed."
+  (let ((index (and satchel--script-ops (satchel--incoming-index))))
+    (dolist (buf (buffer-list))
+      (when (or (not visible-only) (get-buffer-window buf 'visible))
+        (with-current-buffer buf
+          (when (derived-mode-p 'dired-mode)
+            (ignore-errors (satchel--paint-incoming index))))))))
+
+;; Redraw after a Dired buffer is built or reverted.
+(add-hook 'dired-after-readin-hook #'satchel--paint-incoming)
+
+;; Redraw whenever the queue is saved (paste, start, finish, failure,
+;; delete, reorder, retarget, toggle, clear, ...).
+(defun satchel--incoming-after-save (&rest _)
+  "Refresh incoming hints after the queue was saved."
+  (satchel--paint-incoming-in-all-buffers))
+(advice-add 'satchel--queue-save :after #'satchel--incoming-after-save)
+
+;; Redraw after `satchel-queue-reload' and the initial load.
+(defun satchel--incoming-after-load (&rest _)
+  "Refresh incoming hints after the queue was loaded from disk."
+  (satchel--paint-incoming-in-all-buffers))
+(advice-add 'satchel--queue-load :after #'satchel--incoming-after-load)
+
+;; Live progress: throttled, visible buffers only.  Hidden buffers are
+;; fully redrawn at the next queue save or revert.
+(defun satchel--incoming-after-progress (&rest _)
+  "Redraw incoming hints in visible buffers, at most every 0.5 s."
+  (when (and satchel-show-incoming
+             (or (null satchel--last-incoming-refresh)
+                 (>= (float-time (time-since satchel--last-incoming-refresh))
+                     satchel--progress-refresh-interval)))
+    (setq satchel--last-incoming-refresh (current-time))
+    (satchel--paint-incoming-in-all-buffers t)))
+(advice-add 'satchel--executor-update-progress
+            :after #'satchel--incoming-after-progress)
+
+
+;; ---------------------------------------------------------------------
 ;; Load the persisted queue
 ;; ---------------------------------------------------------------------
 
