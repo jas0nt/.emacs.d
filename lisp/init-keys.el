@@ -149,7 +149,7 @@
   [
    ["git"
     ("v" "Status" magit)
-    ("d" "Diff" diff-hl-mode)
+    ("d" "Diff" diff-hl-mode :transient t)
     ("b" "Blamer" blamer-mode)
     ("i" "Commit Info" blamer-show-commit-info)
     ]

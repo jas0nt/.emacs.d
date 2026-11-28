@@ -44,16 +44,15 @@
 (use-package pulsar
   :custom
   (pulsar-pulse t)
-  (pulsar-delay 0.05)
-  ;; 10 pulses x 0.05s = half a second of forced redisplay per window
-  ;; switch; 4 looks the same for a fraction of the cost.
-  (pulsar-iterations 4)
+  (pulsar-delay 0.04)
+  (pulsar-iterations 8)
+  (pulsar-pulse-on-window-change t)
+  (pulsar-face 'my-pulsar-face)
   :config
   (defface my-pulsar-face
-    `((t :background ,(face-attribute 'success :foreground nil t)))
-    "Pulse highlight color, auto-derived from current theme's face."
+    '((t :inherit highlight :extend t))
+    "Pulse highlight color, inherited from the theme's `highlight' face."
     :group 'pulsar)
-  (setq pulsar-face 'my-pulsar-face)
   (pulsar-global-mode 1)
   (advice-add 'keyboard-quit :before #'pulsar-pulse-line))
 
