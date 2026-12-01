@@ -1367,10 +1367,11 @@ already moved, so a retry can finish the remaining files.  A missing
 source with no target is still an error, and a first attempt always
 requires every source, so a source deleted by the user is reported.
 
-Directory-onto-directory conflicts stay rejected as at paste time:
-relaxing them would be unsafe for a same-filesystem move, where `mv'
-does not merge directories the way rsync does.  Type conflicts are
-checked as at paste time."
+Directory-onto-directory conflicts stay rejected as at paste time for
+a first attempt and for same-filesystem moves, where `mv' does not merge
+directories the way rsync does.  A retried cross-filesystem directory
+move is allowed to find its partial copy in the destination, since
+rsync merges it.  Type conflicts are checked as at paste time."
   (pcase (satchel-op-type op)
     ((or 'copy 'move)
      (let* ((type (satchel-op-type op))
@@ -1388,6 +1389,23 @@ checked as at paste time."
                                       (file-symlink-p target)))))
                          files)))
             (remaining (cl-remove-if (lambda (f) (member f moved)) files))
+            ;; A resumed rsync move of a directory legitimately finds the
+            ;; partial copy in the destination; rsync merges it.  Same
+            ;; device moves use `mv', which cannot merge, so they stay
+            ;; rejected.
+            (resumable
+             (and attempted (eq type 'move)
+                  (let ((dest-dev (file-attribute-device-number
+                                   (file-attributes (expand-file-name dest)))))
+                    (cl-remove-if-not
+                     (lambda (f)
+                       (and (satchel--real-directory-p f)
+                            (not (and dest-dev
+                                      (equal dest-dev
+                                             (file-attribute-device-number
+                                              (file-attributes
+                                               (expand-file-name f))))))))
+                     remaining))))
             (missing (cl-remove-if
                       (lambda (f) (or (file-exists-p f) (file-symlink-p f)))
                       remaining)))
@@ -1401,7 +1419,10 @@ checked as at paste time."
          (condition-case err
              (if (eq type 'copy)
                  (satchel--check-paste files nil dest)
-               (satchel--check-paste nil remaining dest))
+               (satchel--check-paste
+                nil
+                (cl-remove-if (lambda (f) (member f resumable)) remaining)
+                dest))
            (user-error (error-message-string err)))))))
     ('delete nil)))
 
@@ -2274,6 +2295,19 @@ the operation again when you are ready."
                    (error-message-string err))))
     (message "Killed the current satchel operation")))
 
+(defun satchel-shutdown ()
+  "Kill the running operation without asking and wait for its cleanup.
+The operation becomes `pending' again; the queue is saved by the sentinel."
+  (when-let* ((proc (get-buffer-process satchel--execute-buffer))
+              ((process-live-p proc)))
+    (process-put proc 'satchel-killed t)
+    (setq satchel--executor-stop-requested t)
+    (delete-process proc)
+    ;; The sentinel needs the event loop; wait up to 10 seconds for it.
+    (with-timeout (10)
+      (while satchel--script-start-time
+        (accept-process-output nil 0.1)))))
+
 (defun satchel-script-clear ()
   "Drop every queued operation.
 Files are not touched.  Asks for confirmation, since it throws the
@@ -2340,9 +2374,15 @@ to `pending' the next time the queue is loaded."
 
 (add-hook 'kill-emacs-query-functions #'satchel--kill-emacs-query)
 
-;; `satchel--lock-release' is a no-op unless this Emacs owns the lock,
-;; so it can be hooked directly.
-(add-hook 'kill-emacs-hook #'satchel--lock-release)
+(defun satchel--kill-emacs-cleanup ()
+  "Stop the running operation, then release the executor lock.
+Runs from `kill-emacs-hook', including on SIGTERM.  The order matters:
+the sentinel must save the queue before the lock is released.
+`satchel--lock-release' is a no-op unless this Emacs owns the lock."
+  (ignore-errors (satchel-shutdown))
+  (satchel--lock-release))
+
+(add-hook 'kill-emacs-hook #'satchel--kill-emacs-cleanup)
 
 ;; ---------------------------------------------------------------------
 ;; Queue actions

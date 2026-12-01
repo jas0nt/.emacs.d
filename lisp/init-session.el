@@ -36,6 +36,22 @@
     (server-start)))
 
 ;; -----------------------------------------------------------------------
+;; Termination signals
+;; -----------------------------------------------------------------------
+;; Route SIGTERM/SIGHUP (systemd shutdown, `pkill -TERM') through
+;; `kill-emacs', so `kill-emacs-hook' runs and state is saved, e.g.
+;; dired-satchel puts its running operation back to pending.  Only bind
+;; signals nobody else handles.
+(defun my/signal-quit-emacs ()
+  "Quit Emacs on a termination signal."
+  (interactive)
+  (kill-emacs))
+
+(dolist (sig '([sigterm] [sighup]))
+  (unless (lookup-key special-event-map sig)
+    (define-key special-event-map sig #'my/signal-quit-emacs)))
+
+;; -----------------------------------------------------------------------
 ;; Recent files
 ;; -----------------------------------------------------------------------
 ;; Required by `consult-recent-file' (used in init-keys.el).
