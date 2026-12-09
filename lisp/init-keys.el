@@ -23,6 +23,7 @@
     ("d" "project dir" consult-projectile-find-dir)
     ("p" "project" consult-projectile-switch-project)
     ("r" "recentf" consult-recent-file)
+    ("R" "project query replace" project-query-replace-regexp)
     ("b" "bookmark" bookmark-jump)
     ("a" "find-file-at-point" find-file-at-point)
     ("c" "clipboard" cxc/find-file-in-clipboard)

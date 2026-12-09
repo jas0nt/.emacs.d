@@ -278,6 +278,7 @@ tab bar is still there when the same buffer is shown elsewhere."
   :config
   (dolist (cmd '(revert-buffer
                  dired-up-directory
+		 dired-next-line
                  my-dired-enter-directory
                  satchel-action-flag-deletion
                  dired-tabs-goto
